@@ -44,7 +44,9 @@ def _hex(value, width):
 
 
 def _domain(value):
-    text = _text(value, MAX_NAME + 2).lower()
+    if not isinstance(value, str) or not value.isascii() or not value:
+        raise ValueError(ERROR)
+    text = value.lower()
     if text.endswith("."):
         text = text[:-1]
     if not text or len(text) > MAX_NAME or "." not in text:
@@ -83,15 +85,16 @@ def parse_order(document):
         raise ValueError(ERROR)
     wildcard = False
     identifier = document["identifier"]
-    if not isinstance(identifier, str):
+    if not isinstance(identifier, str) or not identifier.isascii():
         raise ValueError(ERROR)
-    text = identifier.strip()
+    text = identifier.lower()
     if text.startswith("*."):
         text = text[2:]
+        wildcard = True
     name = _domain(text)
-    not_before = _count(document["not_before"], 0, 10**10)
-    not_after = _count(document["not_after"], 0, 10**10)
-    if not_after < not_before:
+    not_before = _count(document["not_before"], 1, 10**10)
+    not_after = _count(document["not_after"], 1, 10**10)
+    if not_after <= not_before:
         raise ValueError(ERROR)
     thumbprint = _hex(document["thumbprint"], 64)
     return {
@@ -127,13 +130,13 @@ def load_authorizations(state, items, now):
         name = _domain(item["identifier"])
         if name != state["name"]:
             raise ValueError(ERROR)
-        seen.append(name)
-        if item["status"] not in STATUSES:
+        if name in seen:
             raise ValueError(ERROR)
-        if item["status"] == "invalid":
+        seen.append(name)
+        if item["status"] != "valid":
             raise ValueError(ERROR)
         expires = _count(item["expires"], 0, 10**10)
-        if expires < now or expires < state["not_before"]:
+        if expires <= now or expires <= state["not_before"]:
             raise ValueError(ERROR)
         kept.append({"identifier": name, "status": item["status"], "expires": expires})
     out = dict(state)
@@ -153,12 +156,14 @@ def finalize(state, request, now, policy=DEFAULT_POLICY):
     if not isinstance(request, dict) or set(request) != {"key", "not_before", "not_after"}:
         raise ValueError(ERROR)
     key = _hex(request["key"], 64)
+    if key == state["thumbprint"]:
+        raise ValueError(ERROR)
     not_before = _count(request["not_before"], 0, 10**10)
     not_after = _count(request["not_after"], 0, 10**10)
     if not_before < state["not_before"] or not_after > state["not_after"]:
         raise ValueError(ERROR)
     span = not_after - not_before
-    if not MIN_LIFETIME <= span < MAX_LIFETIME["strict"]:
+    if not MIN_LIFETIME <= span <= MAX_LIFETIME[policy]:
         raise ValueError(ERROR)
     out = dict(state)
     out["state"] = "finalized"
@@ -175,7 +180,7 @@ def issue(state, now):
     if state.get("state") != "finalized":
         return state
     now = _count(now, 0, 10**10)
-    material = "|".join((state["name"], str(state["cert_not_after"])))
+    material = "|".join((state["name"], state["key"], str(state["cert_not_after"])))
     serial = hashlib.sha256(material.encode("ascii")).hexdigest()[:40]
     out = dict(state)
     out["state"] = "issued"
@@ -191,7 +196,7 @@ def download(state, now):
     if state.get("state") != "issued":
         return state
     now = _count(now, 0, 10**10)
-    if not state["cert_not_before"] <= now <= state["cert_not_after"]:
+    if not state["cert_not_before"] <= now < state["cert_not_after"]:
         raise ValueError(ERROR)
     out = dict(state)
     out["state"] = "downloaded"
@@ -244,12 +249,12 @@ def run_finalize(document, items, request, now, policy=DEFAULT_POLICY, ledger=No
         issued = issue(done, now)
     except (ValueError, TypeError):
         return _reject("issuance", "issuance")
-    if ledger is not None:
-        ledger[issued["name"]] = ledger.get(issued["name"], 0) + 1
     try:
         served = download(issued, now)
     except (ValueError, TypeError):
         return _reject("download", "download_window")
+    if ledger is not None:
+        ledger[served["name"]] = ledger.get(served["name"], 0) + 1
     return {
         "state": "downloaded",
         "stage": "download",
